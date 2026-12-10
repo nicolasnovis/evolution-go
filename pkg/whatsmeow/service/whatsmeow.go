@@ -519,10 +519,11 @@ func (w whatsmeowService) StartClient(cd *ClientData) {
 	}
 	clientLog := waLog.Stdout("Client", minLevel, true)
 	client := whatsmeow.NewClient(deviceStore, clientLog)
-
-	client_registry.Mu.Lock()
-	w.clientPointer[cd.Instance.Id] = client
-	client_registry.Mu.Unlock()
+	// clientPointer is published later, together with myClientPointer and the
+	// kill channel, by registerClient: writing it here opened a window where
+	// clientPointer held the new client while myClientPointer still held the
+	// old one. (It also means the proxy-config error return below leaves
+	// nothing registered.)
 
 	if cd.IsProxy {
 		var proxyConfig ProxyConfig
@@ -620,7 +621,15 @@ func (w whatsmeowService) StartClient(cd *ClientData) {
 	// channel (still under the per-instance StartLock). Any previous client of
 	// this instance is now an orphan: its kill loop notices on its next tick
 	// and shuts itself down without touching these entries.
-	registerClient(w.myClientPointer, w.killChannel, cd.Instance.Id, mycli)
+	registerClient(w.clientPointer, w.myClientPointer, w.killChannel, cd.Instance.Id, mycli)
+
+	// From here on, a setup failure must not leave a "current" client behind
+	// without a kill loop: later connects would see it registered and do
+	// nothing, and every kill sender would wait for the timeout.
+	abandonSetup := func() {
+		w.loggerWrapper.GetLogger(cd.Instance.Id).LogWarn("[%s] Connect failed — unregistering the client that never started", cd.Instance.Id)
+		abandonClient(w.clientPointer, w.myClientPointer, w.killChannel, cd.Instance.Id, mycli)
+	}
 
 	if client.Store.ID != nil {
 		w.loggerWrapper.GetLogger(cd.Instance.Id).LogInfo("[%s] Already logged in with JID: %s", cd.Instance.Id, client.Store.ID.String())
@@ -632,6 +641,7 @@ func (w whatsmeowService) StartClient(cd *ClientData) {
 				err = client.Connect()
 				if err != nil {
 					w.loggerWrapper.GetLogger(cd.Instance.Id).LogError("[%s] Falha na segunda tentativa de conexão: %v", cd.Instance.Id, err)
+					abandonSetup()
 					return
 				}
 			} else if strings.Contains(err.Error(), "username/password authentication failed") {
@@ -644,11 +654,13 @@ func (w whatsmeowService) StartClient(cd *ClientData) {
 				err = client.Connect()
 				if err != nil {
 					w.loggerWrapper.GetLogger(cd.Instance.Id).LogError("[%s] Failed to connect even without proxy: %v", cd.Instance.Id, err)
+					abandonSetup()
 					return
 				}
 				w.loggerWrapper.GetLogger(cd.Instance.Id).LogInfo("[%s] Successfully connected without proxy", cd.Instance.Id)
 			} else {
 				w.loggerWrapper.GetLogger(cd.Instance.Id).LogError("[%s] Failed to connect: %v", cd.Instance.Id, err)
+				abandonSetup()
 				return
 			}
 		}
@@ -667,6 +679,7 @@ func (w whatsmeowService) StartClient(cd *ClientData) {
 				err = client.Connect()
 				if err != nil {
 					w.loggerWrapper.GetLogger(cd.Instance.Id).LogError("[%s] Falha na segunda tentativa de conexão: %v", cd.Instance.Id, err)
+					abandonSetup()
 					return
 				}
 			} else if strings.Contains(err.Error(), "username/password authentication failed") {
@@ -679,11 +692,13 @@ func (w whatsmeowService) StartClient(cd *ClientData) {
 				err = client.Connect()
 				if err != nil {
 					w.loggerWrapper.GetLogger(cd.Instance.Id).LogError("[%s] Failed to connect even without proxy: %v", cd.Instance.Id, err)
+					abandonSetup()
 					return
 				}
 				w.loggerWrapper.GetLogger(cd.Instance.Id).LogInfo("[%s] Successfully connected without proxy", cd.Instance.Id)
 			} else {
 				w.loggerWrapper.GetLogger(cd.Instance.Id).LogError("[%s] Failed to connect: %v", cd.Instance.Id, err)
+				abandonSetup()
 				return
 			}
 		}
@@ -2489,6 +2504,11 @@ func (mycli *MyClient) myEventHandler(rawEvt interface{}) {
 			mycli.loggerWrapper.GetLogger(mycli.userID).LogWarn("[%s] Pairing socket closed by server — not restarting, waiting for explicit connect", mycli.userID)
 			if err := mycli.instanceRepository.UpdateQrcode(mycli.userID, ""); err != nil {
 				mycli.loggerWrapper.GetLogger(mycli.userID).LogError("[%s] Error clearing qrcode: %v", mycli.userID, err)
+			}
+			// A passkey ceremony bound to this dead socket can never finish;
+			// left behind it would make the next client pause its QR rotation.
+			if mycli.passkeyCeremony != nil {
+				mycli.passkeyCeremony.Clear(mycli.userID)
 			}
 			go func() {
 				if !client_registry.SendKill(mycli.killChan, false, client_registry.KillSendTimeout) {

@@ -371,10 +371,12 @@ func (i instances) Logout(instance *instance_model.Instance) (*instance_model.In
 		client_registry.Mu.RLock()
 		killChan := i.killChannel[instance.Id]
 		client_registry.Mu.RUnlock()
-		client_registry.SendKill(killChan, true, client_registry.KillSendTimeout)
+		// `false`: after an explicit logout the instance waits for an explicit
+		// connect; a restart here would open a new QR session on its own.
+		client_registry.SendKill(killChan, false, client_registry.KillSendTimeout)
 
-		// Compare-and-delete: by now the kill loop may already have started a
-		// new client; its entries must survive.
+		// Compare-and-delete: a newer client may have been registered in the
+		// meantime; its entries must survive.
 		client_registry.Mu.Lock()
 		if i.clientPointer[instance.Id] == client {
 			delete(i.clientPointer, instance.Id)
@@ -394,10 +396,12 @@ func (i instances) Logout(instance *instance_model.Instance) (*instance_model.In
 		client_registry.Mu.RLock()
 		killChan := i.killChannel[instance.Id]
 		client_registry.Mu.RUnlock()
-		client_registry.SendKill(killChan, true, client_registry.KillSendTimeout)
+		// `false`: after an explicit logout the instance waits for an explicit
+		// connect; a restart here would open a new QR session on its own.
+		client_registry.SendKill(killChan, false, client_registry.KillSendTimeout)
 
-		// Compare-and-delete: by now the kill loop may already have started a
-		// new client; its entries must survive.
+		// Compare-and-delete: a newer client may have been registered in the
+		// meantime; its entries must survive.
 		client_registry.Mu.Lock()
 		if i.clientPointer[instance.Id] == client {
 			delete(i.clientPointer, instance.Id)

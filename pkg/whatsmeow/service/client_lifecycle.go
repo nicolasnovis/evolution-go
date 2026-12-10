@@ -22,10 +22,12 @@ import (
 // is still the current one.
 const orphanCheckInterval = time.Second
 
-// registerClient publishes mycli as the current client of id, together with
-// its own kill channel, in a single critical section.
-func registerClient(myClients map[string]*MyClient, kills map[string]chan bool, id string, mycli *MyClient) {
+// registerClient publishes mycli as the current client of id — its whatsmeow
+// client, the MyClient and its own kill channel — in a single critical
+// section, so readers never see a mix of an old and a new client.
+func registerClient(clients map[string]*whatsmeow.Client, myClients map[string]*MyClient, kills map[string]chan bool, id string, mycli *MyClient) {
 	client_registry.Mu.Lock()
+	clients[id] = mycli.WAClient
 	kills[id] = mycli.killChan
 	myClients[id] = mycli
 	client_registry.Mu.Unlock()
@@ -82,6 +84,14 @@ func deleteEntriesIfSame(
 // channel) and nothing else. Returns whether mycli was still current.
 func unregisterClient(clients map[string]*whatsmeow.Client, myClients map[string]*MyClient, kills map[string]chan bool, id string, mycli *MyClient) bool {
 	return deleteEntriesIfSame(clients, myClients, kills, id, mycli.WAClient, mycli, mycli.killChan)
+}
+
+// abandonClient undoes the registration of a client whose setup failed before
+// its kill loop started: removes its own entries (only if still its own) and
+// retires it, so the next connect starts a fresh client.
+func abandonClient(clients map[string]*whatsmeow.Client, myClients map[string]*MyClient, kills map[string]chan bool, id string, mycli *MyClient) {
+	unregisterClient(clients, myClients, kills, id, mycli)
+	mycli.retire()
 }
 
 // waitForKill parks a client's kill loop until the client must stop.

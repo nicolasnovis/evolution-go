@@ -14,7 +14,9 @@ import (
 	"github.com/evolution-foundation/evolution-go/pkg/config"
 	instance_model "github.com/evolution-foundation/evolution-go/pkg/instance/model"
 	instance_repository "github.com/evolution-foundation/evolution-go/pkg/instance/repository"
+	"github.com/evolution-foundation/evolution-go/pkg/internal/client_registry"
 	logger_wrapper "github.com/evolution-foundation/evolution-go/pkg/logger"
+	"github.com/evolution-foundation/evolution-go/pkg/passkey/ceremony"
 )
 
 // ---- fakes (no database, no WhatsApp) ----
@@ -138,8 +140,7 @@ func (e *testEnv) newClient(paired bool) *MyClient {
 
 // register publishes the client the way StartClient does.
 func (e *testEnv) register(mycli *MyClient) {
-	e.clients[testInstanceID] = mycli.WAClient
-	registerClient(e.myClients, e.kills, testInstanceID, mycli)
+	registerClient(e.clients, e.myClients, e.kills, testInstanceID, mycli)
 }
 
 // expectKill waits for a kill signal on ch and returns its value.
@@ -467,5 +468,79 @@ func TestPresenceUpdatesDoNotStealKillSignals(t *testing.T) {
 	case <-done:
 	case <-time.After(2 * time.Second):
 		t.Fatal("presence goroutine did not stop with its client")
+	}
+}
+
+// ---- registration ----
+
+func TestRegisterClientPublishesAllEntriesTogether(t *testing.T) {
+	e := newTestEnv(t)
+	old := e.newClient(false)
+	e.register(old)
+	fresh := e.newClient(false)
+	registerClient(e.clients, e.myClients, e.kills, testInstanceID, fresh)
+
+	if e.clients[testInstanceID] != fresh.WAClient || e.myClients[testInstanceID] != fresh || e.kills[testInstanceID] != fresh.killChan {
+		t.Fatal("registerClient did not publish client, MyClient and kill channel together")
+	}
+}
+
+// A Connect() failure after registration must not leave a "current" client
+// without a kill loop behind.
+func TestAbandonClientAfterFailedConnectClearsRegistry(t *testing.T) {
+	e := newTestEnv(t)
+	cur := e.newClient(false)
+	e.register(cur)
+
+	abandonClient(e.clients, e.myClients, e.kills, testInstanceID, cur)
+
+	if len(e.clients)+len(e.myClients)+len(e.kills) != 0 {
+		t.Fatal("failed client still registered")
+	}
+	if !isClosed(cur.stopped) {
+		t.Fatal("failed client not marked stopped")
+	}
+	// Kill senders find nothing to wait for.
+	start := time.Now()
+	if client_registry.SendKill(e.kills[testInstanceID], true, time.Second) {
+		t.Fatal("kill delivered to an abandoned client")
+	}
+	if time.Since(start) > 100*time.Millisecond {
+		t.Fatal("kill sender waited for an abandoned client")
+	}
+}
+
+func TestAbandonClientKeepsNewerClient(t *testing.T) {
+	e := newTestEnv(t)
+	old := e.newClient(false)
+	e.register(old)
+	fresh := e.newClient(false)
+	e.register(fresh)
+
+	abandonClient(e.clients, e.myClients, e.kills, testInstanceID, old)
+
+	if e.myClients[testInstanceID] != fresh || e.clients[testInstanceID] != fresh.WAClient || e.kills[testInstanceID] != fresh.killChan {
+		t.Fatal("abandoning a stale client removed the current client's entries")
+	}
+	if isClosed(fresh.stopped) {
+		t.Fatal("abandoning a stale client stopped the current one")
+	}
+}
+
+func TestDisconnectedOnPairingSocketClearsPasskeyCeremony(t *testing.T) {
+	e := newTestEnv(t)
+	cur := e.newClient(false)
+	cur.passkeyCeremony = ceremony.NewStore()
+	cur.passkeyCeremony.Start(testInstanceID, []byte(`{}`))
+	if !cur.passkeyCeremony.HasActiveByInstance(testInstanceID) {
+		t.Skip("ceremony store does not report a freshly started ceremony as active")
+	}
+	e.register(cur)
+
+	cur.myEventHandler(&events.Disconnected{})
+	expectKill(t, cur.killChan)
+
+	if cur.passkeyCeremony.HasActiveByInstance(testInstanceID) {
+		t.Fatal("dead passkey ceremony left behind; next client would pause its QR rotation")
 	}
 }

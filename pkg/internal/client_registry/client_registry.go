@@ -21,7 +21,10 @@
 //   - Writers take Mu.Lock(); readers take Mu.RLock().
 package client_registry
 
-import "sync"
+import (
+	"sync"
+	"time"
+)
 
 // Mu guards clientPointer, myClientPointer and killChannel.
 var Mu sync.RWMutex
@@ -37,4 +40,36 @@ var startLocks sync.Map
 func StartLock(instanceId string) *sync.Mutex {
 	l, _ := startLocks.LoadOrStore(instanceId, &sync.Mutex{})
 	return l.(*sync.Mutex)
+}
+
+// KillSendTimeout caps how long any sender waits for a client's kill loop to
+// take a kill signal. A kill loop that is gone (client already torn down,
+// replaced, or never started) must never park the sender forever.
+const KillSendTimeout = 5 * time.Second
+
+// SendKill delivers restart on ch, giving up after timeout. It returns true
+// only when the signal was actually received. A nil channel (no client
+// registered) returns false immediately, and a closed channel (instance
+// deleted) returns false instead of panicking.
+//
+// Never call it while holding Mu: the receiver takes Mu to clean the maps.
+func SendKill(ch chan bool, restart bool, timeout time.Duration) (sent bool) {
+	if ch == nil {
+		return false
+	}
+	defer func() {
+		// Sending on a closed channel panics; a deleted instance closes its
+		// kill channel, so treat that as "nobody to signal".
+		if recover() != nil {
+			sent = false
+		}
+	}()
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case ch <- restart:
+		return true
+	case <-timer.C:
+		return false
+	}
 }

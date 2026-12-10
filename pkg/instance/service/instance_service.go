@@ -265,9 +265,9 @@ func (i instances) Connect(data *ConnectStruct, instance *instance_model.Instanc
 	if !isInstanceRunning {
 		i.loggerWrapper.GetLogger(instance.Id).LogInfo("[%s] Starting new client instance", instance.Id)
 
-		client_registry.Mu.Lock()
-		i.killChannel[instance.Id] = make(chan bool)
-		client_registry.Mu.Unlock()
+		// No kill channel is created here: StartClient creates one per client
+		// when it registers it (overwriting the map here detached a live
+		// client's kill loop from every sender).
 
 		clientData := &whatsmeow_service.ClientData{
 			Instance:      instance,
@@ -326,11 +326,14 @@ func (i instances) Disconnect(instance *instance_model.Instance) (*instance_mode
 	if client.IsConnected() {
 		if client.IsLoggedIn() {
 			i.loggerWrapper.GetLogger(instance.Id).LogInfo("[%s] Disconnection successful", instance.Id)
-			// Blocking send done OUTSIDE the registry lock (the receiver takes the write lock).
+			// Send done OUTSIDE the registry lock (the receiver takes the write
+			// lock) and bounded, so a gone kill loop cannot hang the request.
 			client_registry.Mu.RLock()
 			killChan := i.killChannel[instance.Id]
 			client_registry.Mu.RUnlock()
-			killChan <- true
+			if !client_registry.SendKill(killChan, true, client_registry.KillSendTimeout) {
+				i.loggerWrapper.GetLogger(instance.Id).LogWarn("[%s] Disconnect kill not taken (no live kill loop)", instance.Id)
+			}
 
 			instance.Events = ""
 
@@ -368,14 +371,17 @@ func (i instances) Logout(instance *instance_model.Instance) (*instance_model.In
 		client_registry.Mu.RLock()
 		killChan := i.killChannel[instance.Id]
 		client_registry.Mu.RUnlock()
-		select {
-		case killChan <- true:
-		case <-time.After(5 * time.Second):
-		}
+		client_registry.SendKill(killChan, true, client_registry.KillSendTimeout)
 
+		// Compare-and-delete: by now the kill loop may already have started a
+		// new client; its entries must survive.
 		client_registry.Mu.Lock()
-		delete(i.clientPointer, instance.Id)
-		delete(i.killChannel, instance.Id)
+		if i.clientPointer[instance.Id] == client {
+			delete(i.clientPointer, instance.Id)
+		}
+		if killChan != nil && i.killChannel[instance.Id] == killChan {
+			delete(i.killChannel, instance.Id)
+		}
 		client_registry.Mu.Unlock()
 
 		i.loggerWrapper.GetLogger(instance.Id).LogInfo("[%s] Logout successful", instance.Id)
@@ -388,14 +394,17 @@ func (i instances) Logout(instance *instance_model.Instance) (*instance_model.In
 		client_registry.Mu.RLock()
 		killChan := i.killChannel[instance.Id]
 		client_registry.Mu.RUnlock()
-		select {
-		case killChan <- true:
-		case <-time.After(5 * time.Second):
-		}
+		client_registry.SendKill(killChan, true, client_registry.KillSendTimeout)
 
+		// Compare-and-delete: by now the kill loop may already have started a
+		// new client; its entries must survive.
 		client_registry.Mu.Lock()
-		delete(i.clientPointer, instance.Id)
-		delete(i.killChannel, instance.Id)
+		if i.clientPointer[instance.Id] == client {
+			delete(i.clientPointer, instance.Id)
+		}
+		if killChan != nil && i.killChannel[instance.Id] == killChan {
+			delete(i.killChannel, instance.Id)
+		}
 		client_registry.Mu.Unlock()
 
 		i.loggerWrapper.GetLogger(instance.Id).LogInfo("[%s] Disconnection successful", instance.Id)
@@ -761,9 +770,9 @@ func (i instances) ForceReconnect(instanceId string, number string) error {
 
 	subscribedEvents := strings.Split(instance.Events, ",")
 
-	client_registry.Mu.Lock()
-	i.killChannel[instance.Id] = make(chan bool)
-	client_registry.Mu.Unlock()
+	// The new client's kill channel is created by StartClient itself. Creating
+	// it here (before snapshotting the "old" one below) made oldKillChan the
+	// NEW channel, so the old client's loop never got the kill.
 
 	clientData := &whatsmeow_service.ClientData{
 		Instance:      instance,
@@ -792,14 +801,17 @@ func (i instances) ForceReconnect(instanceId string, number string) error {
 	if oldClient != nil {
 		oldClient.Disconnect()
 
-		select {
-		case oldKillChan <- true:
-		case <-time.After(5 * time.Second):
-		}
+		// `false`: this function starts the new client itself just below; a
+		// `true` would make the old loop start a second one in parallel.
+		client_registry.SendKill(oldKillChan, false, client_registry.KillSendTimeout)
 
 		client_registry.Mu.Lock()
-		delete(i.clientPointer, instance.Id)
-		delete(i.killChannel, instance.Id)
+		if i.clientPointer[instance.Id] == oldClient {
+			delete(i.clientPointer, instance.Id)
+		}
+		if oldKillChan != nil && i.killChannel[instance.Id] == oldKillChan {
+			delete(i.killChannel, instance.Id)
+		}
 		client_registry.Mu.Unlock()
 	}
 

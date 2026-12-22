@@ -8,8 +8,11 @@
 package events
 
 import (
+	"encoding/base64"
+	"encoding/json"
 	"fmt"
 	"strconv"
+	"strings"
 	"time"
 
 	"go.mau.fi/util/jsontime"
@@ -676,4 +679,50 @@ type NotifyAccountReachoutTimelock struct {
 	EnforcementType     string              `json:"enforcement_type,omitempty"`
 	IsActive            bool                `json:"is_active,omitzero"`
 	TimeEnforcementEnds jsontime.UnixString `json:"time_enforcement_ends,omitzero"`
+}
+
+type ScheduledMessagePost struct {
+	Mex         MexNotificationData `json:"-"`
+	ChatJID     types.JID           `json:"chat_jid"`
+	RevealKeyID string              `json:"rkid"`
+	Status      string              `json:"status"`
+}
+
+type ScheduledMessageReveal struct {
+	Mex                MexNotificationData `json:"-"`
+	ChatJID            types.JID           `json:"chat_jid"`
+	SenderJID          types.JID           `json:"sender_user_jid"`
+	RevealKeyID        string              `json:"rkid"`
+	RevealKey          []byte              `json:"rk"`
+	ScheduledTimestamp jsontime.Unix       `json:"st"`
+}
+
+// UnmarshalJSON (N1 PATCH, not upstream) accepts what WhatsApp Web accepts for the reveal key and the time.
+// The official client converts rk from URL-safe base64 before decoding it, so the server may send "-", "_" or
+// no padding; the plain []byte decoding would fail, the whole notice would be dropped and the message lost,
+// because the key is sent only once. st is taken as a number or as a numeric string.
+func (evt *ScheduledMessageReveal) UnmarshalJSON(data []byte) error {
+	var raw struct {
+		ChatJID     string          `json:"chat_jid"`
+		SenderJID   string          `json:"sender_user_jid"`
+		RevealKeyID string          `json:"rkid"`
+		RevealKey   string          `json:"rk"`
+		ScheduledAt json.RawMessage `json:"st"`
+	}
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return err
+	}
+	standard := strings.NewReplacer("-", "+", "_", "/").Replace(strings.TrimRight(raw.RevealKey, "="))
+	key, err := base64.RawStdEncoding.DecodeString(standard)
+	if err != nil {
+		return fmt.Errorf("invalid scheduled message reveal key: %w", err)
+	}
+	evt.RevealKeyID, evt.RevealKey = raw.RevealKeyID, key
+	// Informative only (the message is found by rkid), so an odd JID must not cost the key.
+	evt.ChatJID, _ = types.ParseJID(raw.ChatJID)
+	evt.SenderJID, _ = types.ParseJID(raw.SenderJID)
+	if st, err := strconv.ParseInt(strings.Trim(string(raw.ScheduledAt), `"`), 10, 64); err == nil && st > 0 {
+		evt.ScheduledTimestamp = jsontime.U(time.Unix(st, 0))
+	}
+	return nil
 }

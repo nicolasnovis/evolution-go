@@ -103,6 +103,7 @@ type whatsmeowService struct {
 	natsProducer       producer_interfaces.Producer
 	loggerWrapper      *logger_wrapper.LoggerManager
 	passkeyCeremony    *ceremony.Store
+	scheduled          *scheduledTracker // messages scheduled natively on WhatsApp (scheduled_message.go)
 }
 
 type MyClient struct {
@@ -136,6 +137,7 @@ type MyClient struct {
 	loggerWrapper      *logger_wrapper.LoggerManager
 	qrcodeCount        int
 	passkeyCeremony    *ceremony.Store
+	scheduled          *scheduledTracker // shared by every client of the service (scheduled_message.go)
 	// killChan is THIS client's own kill channel. It is created with the
 	// client and published in killChannel[userID] by registerClient; the kill
 	// loop in StartClient listens ONLY to it. Senders that want to stop this
@@ -611,6 +613,7 @@ func (w whatsmeowService) StartClient(cd *ClientData) {
 		loggerWrapper:      w.loggerWrapper,
 		qrcodeCount:        0,
 		passkeyCeremony:    w.passkeyCeremony,
+		scheduled:          w.scheduled,
 		killChan:           make(chan bool),
 		stopped:            make(chan struct{}),
 	}
@@ -1185,6 +1188,9 @@ func (mycli *MyClient) myEventHandler(rawEvt interface{}) {
 		mycli.loggerWrapper.GetLogger(mycli.userID).LogWarn("[%s] events.AppStateSyncError %s (fullSync=%v): %v", mycli.userID, evt.Name, evt.FullSync, evt.Error)
 		go mycli.healAppState(evt.Name, evt.FullSync, evt.Error)
 	case *events.Connected, *events.PushNameSetting:
+		if _, connected := rawEvt.(*events.Connected); connected {
+			go mycli.resumeScheduled()
+		}
 		mycli.loggerWrapper.GetLogger(mycli.userID).LogInfo("[%s] events.Connected to Whatsapp for user '%s'", mycli.userID, mycli.WAClient.Store.PushName)
 		if len(mycli.WAClient.Store.PushName) > 0 {
 			doWebhook = true
@@ -1442,7 +1448,17 @@ func (mycli *MyClient) myEventHandler(rawEvt interface{}) {
 		dataMap["expire"] = evt.Expire
 
 		postMap["data"] = dataMap
+	case *events.ScheduledMessagePost:
+		mycli.handleScheduledPost(evt)
+		return
+	case *events.ScheduledMessageReveal:
+		mycli.handleScheduledReveal(evt)
+		return
 	case *events.Message:
+		// N1 PATCH: scheduled messages stay in the engine until their time (scheduled_message.go).
+		if mycli.interceptScheduled(evt) {
+			return
+		}
 		doWebhook = true
 		postMap["event"] = "Message"
 		// Message received
@@ -2157,6 +2173,8 @@ func (mycli *MyClient) myEventHandler(rawEvt interface{}) {
 
 		mycli.loggerWrapper.GetLogger(mycli.userID).LogInfo("[%s] ===== MESSAGE PROCESSING COMPLETED ===== ID: %s, From: %s, Type: %s, Webhook: %v", mycli.userID, evt.Info.ID, evt.Info.Chat.String(), evt.Info.Type, doWebhook)
 	case *events.Receipt:
+		// Before the ignore rules and before the receipt itself goes out: it may reveal the message it is about.
+		mycli.confirmScheduledByReceipt(evt)
 		doWebhook = true
 		postMap["event"] = "Receipt"
 
@@ -2323,6 +2341,10 @@ func (mycli *MyClient) myEventHandler(rawEvt interface{}) {
 	case *events.HistorySync:
 		doWebhook = true
 		postMap["event"] = "HistorySync"
+		if clean := mycli.parkScheduledInHistory(evt.Data); clean != evt.Data {
+			evt = &events.HistorySync{Data: clean, Notification: evt.Notification}
+			postMap["data"] = evt
+		}
 
 		mycli.loggerWrapper.GetLogger(mycli.userID).LogInfo("[%s] History sync event received %+v", mycli.userID, evt.Data.SyncType)
 	case *events.AppState:
@@ -3444,6 +3466,7 @@ func NewWhatsmeowService(
 	instanceRepository instance_repository.InstanceRepository,
 	authDB *sql.DB,
 	messageRepository message_repository.MessageRepository,
+	scheduledRepository message_repository.ScheduledMessageRepository,
 	labelRepository label_repository.LabelRepository,
 	config *config.Config,
 	killChannel map[string](chan bool),
@@ -3481,6 +3504,7 @@ func NewWhatsmeowService(
 		natsProducer:       natsProducer,
 		loggerWrapper:      loggerWrapper,
 		passkeyCeremony:    ceremony.NewStore(),
+		scheduled:          newScheduledTracker(scheduledRepository),
 	}
 }
 

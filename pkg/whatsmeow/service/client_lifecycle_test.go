@@ -57,6 +57,7 @@ type fakeService struct {
 	mu               sync.Mutex
 	reconnects       []string
 	webhooks         []string
+	payloads         [][]byte
 }
 
 func (s *fakeService) ReconnectClient(id string) error {
@@ -66,10 +67,11 @@ func (s *fakeService) ReconnectClient(id string) error {
 	return nil
 }
 
-func (s *fakeService) CallWebhook(_ *instance_model.Instance, queue string, _ []byte) {
+func (s *fakeService) CallWebhook(_ *instance_model.Instance, queue string, payload []byte) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.webhooks = append(s.webhooks, queue)
+	s.payloads = append(s.payloads, payload)
 }
 
 func (s *fakeService) SendToGlobalQueues(string, []byte, string) {}

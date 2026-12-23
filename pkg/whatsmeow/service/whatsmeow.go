@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"os"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -151,6 +152,8 @@ type MyClient struct {
 	// of competing for kill signals.
 	stopped     chan struct{}
 	stoppedOnce sync.Once
+	// qrSecretRotated carries pairing-secret rotations to the QR goroutine (qr_rotation.go).
+	qrSecretRotated chan *events.RotateADVSecret
 	// reconnectingUndecryptable: single-flight guard for the async reconnect triggered by
 	// undecryptable messages with ID 66/67 (see the UndecryptableMessage case).
 	reconnectingUndecryptable atomic.Bool
@@ -616,6 +619,7 @@ func (w whatsmeowService) StartClient(cd *ClientData) {
 		scheduled:          w.scheduled,
 		killChan:           make(chan bool),
 		stopped:            make(chan struct{}),
+		qrSecretRotated:    make(chan *events.RotateADVSecret, qrSecretRotationBuffer),
 	}
 
 	mycli.eventHandlerID = mycli.WAClient.AddEventHandler(mycli.myEventHandler)
@@ -850,12 +854,13 @@ func processPresenceUpdates(mycli *MyClient) {
 // fan-out) and the timeout teardown; only the trigger (batch vs. per-code) and
 // the rotation/self-timer are new. Runs in its own goroutine so it never blocks
 // the whatsmeow event dispatch.
-func (mycli *MyClient) handleQRCodes(codes []string) {
+func (mycli *MyClient) handleQRCodes(batch []string) {
+	codes := slices.Clone(batch) // rewritten when the pairing secret rotates; the event is shared
 	go func() {
 		instanceID := mycli.userID
 		pairStart := time.Now()
 		const qrPairDeadline = 3 * time.Minute // teto de relógio: para de gerar QR se ninguém escanear
-		for i, code := range codes {
+		for i := range codes {
 			// A successful pair (Store.ID set) or an in-flight passkey ceremony
 			// supersedes QR — stop rotating WITHOUT tearing down. Store.ID stays
 			// nil throughout a passkey ceremony (it is only set at PairSuccess),
@@ -917,49 +922,21 @@ func (mycli *MyClient) handleQRCodes(codes []string) {
 				return
 			}
 
-			if mycli.config.LogType != "json" {
-				fmt.Println("QR code:\n", code)
-			}
-
-			image, _ := qrcode.Encode(code, qrcode.Medium, 256)
-			base64qrcode := "data:image/png;base64," + base64.StdEncoding.EncodeToString(image)
-			base64WithCode := base64qrcode + "|" + code
-
-			if err := mycli.instanceRepository.UpdateQrcode(instanceID, base64WithCode); err != nil {
-				mycli.loggerWrapper.GetLogger(instanceID).LogError("[%s] Error updating instance: %s", instanceID, err)
-			}
-
-			postMap := map[string]interface{}{
-				"event": "QRCode",
-				"data": map[string]interface{}{
-					"qrcode":   base64qrcode,
-					"code":     code,
-					"count":    mycli.qrcodeCount,
-					"maxCount": mycli.config.QrcodeMaxCount,
-				},
-				"instanceToken": mycli.token,
-				"instanceId":    instanceID,
-				"instanceName":  mycli.Instance.Name,
-			}
-			queueName := strings.ToLower(fmt.Sprintf("%s.%s", instanceID, "QRCode"))
-			if values, err := json.Marshal(postMap); err == nil {
-				go mycli.service.CallWebhook(mycli.Instance, queueName, values)
-				if mycli.config.AmqpGlobalEnabled || mycli.config.NatsGlobalEnabled {
-					go mycli.service.SendToGlobalQueues("QRCode", values, instanceID)
-				}
-			} else {
-				mycli.loggerWrapper.GetLogger(instanceID).LogError("[%s] Failed to marshal JSON for queue", instanceID)
-			}
+			mycli.publishQRCode(codes[i])
 
 			// Rotation timing: first code lives ~60s, subsequent ~20s (whatsmeow native).
 			timeout := 20 * time.Second
 			if i == 0 {
 				timeout = 60 * time.Second
 			}
-			select {
-			case <-time.After(timeout):
-			case <-mycli.stopped:
-				// This client was killed/replaced while its code was on screen.
+			if !mycli.holdQRCode(codes[i:], timeout, func(code string) bool {
+				if mycli.hasSession() || !mycli.isCurrent() ||
+					(mycli.passkeyCeremony != nil && mycli.passkeyCeremony.HasActiveByInstance(instanceID)) {
+					return false // paired, replaced or in a passkey ceremony: QR is over
+				}
+				mycli.publishQRCode(code) // same code, new secret: does not count towards QrcodeMaxCount
+				return true
+			}) {
 				return
 			}
 		}
@@ -975,6 +952,44 @@ func (mycli *MyClient) handleQRCodes(codes []string) {
 			mycli.teardownQR("", false)
 		}
 	}()
+}
+
+// publishQRCode makes code the instance's current QR (database + webhook/queues).
+func (mycli *MyClient) publishQRCode(code string) {
+	instanceID := mycli.userID
+	if mycli.config.LogType != "json" {
+		fmt.Println("QR code:\n", code)
+	}
+
+	image, _ := qrcode.Encode(code, qrcode.Medium, 256)
+	base64qrcode := "data:image/png;base64," + base64.StdEncoding.EncodeToString(image)
+	base64WithCode := base64qrcode + "|" + code
+
+	if err := mycli.instanceRepository.UpdateQrcode(instanceID, base64WithCode); err != nil {
+		mycli.loggerWrapper.GetLogger(instanceID).LogError("[%s] Error updating instance: %s", instanceID, err)
+	}
+
+	postMap := map[string]interface{}{
+		"event": "QRCode",
+		"data": map[string]interface{}{
+			"qrcode":   base64qrcode,
+			"code":     code,
+			"count":    mycli.qrcodeCount,
+			"maxCount": mycli.config.QrcodeMaxCount,
+		},
+		"instanceToken": mycli.token,
+		"instanceId":    instanceID,
+		"instanceName":  mycli.Instance.Name,
+	}
+	queueName := strings.ToLower(fmt.Sprintf("%s.%s", instanceID, "QRCode"))
+	if values, err := json.Marshal(postMap); err == nil {
+		go mycli.service.CallWebhook(mycli.Instance, queueName, values)
+		if mycli.config.AmqpGlobalEnabled || mycli.config.NatsGlobalEnabled {
+			go mycli.service.SendToGlobalQueues("QRCode", values, instanceID)
+		}
+	} else {
+		mycli.loggerWrapper.GetLogger(instanceID).LogError("[%s] Failed to marshal JSON for queue", instanceID)
+	}
 }
 
 // teardownQR clears the QR state and emits a QRTimeout event, then signals the
@@ -1167,6 +1182,9 @@ func (mycli *MyClient) myEventHandler(rawEvt interface{}) {
 		// New-device pairing emits QR codes here (we connect without GetQRChannel
 		// so the socket survives a passkey ceremony). Forward + rotate them.
 		mycli.handleQRCodes(evt.Codes)
+		return
+	case *events.RotateADVSecret:
+		mycli.queueQRSecretRotation(evt)
 		return
 	case *events.AppStateSyncComplete:
 		// A collection just resynced cleanly — clear any auto-heal backoff/poison flag for it.

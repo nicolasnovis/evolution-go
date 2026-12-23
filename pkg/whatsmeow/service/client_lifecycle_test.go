@@ -135,6 +135,7 @@ func (e *testEnv) newClient(paired bool) *MyClient {
 		loggerWrapper:      e.logs,
 		killChan:           make(chan bool),
 		stopped:            make(chan struct{}),
+		qrSecretRotated:    make(chan *events.RotateADVSecret, qrSecretRotationBuffer),
 	}
 	mycli.eventHandlerID = wa.AddEventHandler(func(any) {})
 	return mycli
